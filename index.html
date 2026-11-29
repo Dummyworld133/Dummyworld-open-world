@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#93c86c">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="더미월드">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="manifest" href="manifest.webmanifest">
+<title>더미월드 오픈월드</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#8fc46a;touch-action:none;
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent}
+  canvas{display:block;position:fixed;inset:0;width:100%;height:100%}
+  #hint{position:fixed;left:50%;bottom:calc(14px + env(safe-area-inset-bottom));transform:translateX(-50%);
+    font:600 13px/1.3 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;
+    color:#2b3a1f;background:rgba(255,255,255,.72);padding:7px 14px;border-radius:999px;
+    border:2px solid #1d1d1d;white-space:nowrap;pointer-events:none;transition:opacity .6s}
+  #hint.hide{opacity:0}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint">탭하면 이동 · 끌면 조이스틱 · PC는 방향키/WASD</div>
+<script>
+(() => {
+'use strict';
+const SHEET_SRC = "sprites/dummy1_sheet.png";
+
+// ---------- config ----------
+const WORLD_W = 3200, WORLD_H = 3200;
+const FRAME_PX = 256;          // frame size inside sheet (source 1000x1000 scaled)
+const SPRITE_SIZE = 190;       // drawn frame size in world units (full 1000x1000 frame)
+const FEET_Y = 0.95;           // feet line inside the frame (~950/1000)
+const SPEED = 300;             // world units / sec
+const FRAME_TIME = 0.15;       // sec per walk frame
+const PLAYER_R = 26;           // collision radius at the feet
+const ROW = { down:0, up:1, right:2, left:3 };
+
+// ---------- canvas ----------
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, ZOOM = 1;
+function resize(){
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  // keep roughly the same field of view on phones and desktops
+  ZOOM = Math.max(0.45, Math.min(1.1, Math.min(W, H) / 760));
+}
+window.addEventListener('resize', resize); resize();
+
+// ---------- seeded random ----------
+let seed = 20261130;
+const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+const rr = (a, b) => a + rnd() * (b - a);
+
+// ---------- hand-drawn helpers ----------
+const INK = '#1d1d1d';
+function wobblyBlob(g, cx, cy, rx, ry, jitter, pts = 14){
+  g.beginPath();
+  const p = [];
+  for (let i = 0; i < pts; i++){
+    const a = i / pts * Math.PI * 2;
+    const j = 1 + rr(-jitter, jitter);
+    p.push([cx + Math.cos(a) * rx * j, cy + Math.sin(a) * ry * j]);
+  }
+  for (let i = 0; i < pts; i++){
+    const a = p[i], b = p[(i + 1) % pts];
+    const mx = (a[0] + b[0]) / 2, my = (a[1] + b[1]) / 2;
+    if (i === 0) g.moveTo(mx, my); else g.quadraticCurveTo(a[0], a[1], mx, my);
+  }
+  const a = p[0], b = p[1];
+  g.quadraticCurveTo(a[0], a[1], (a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
+  g.closePath();
+}
+function mkCanvas(w, h){ const c = document.createElement('canvas'); c.width = w; c.height = h; return [c, c.getContext('2d')]; }
+
+// ---------- ground tile (grass) ----------
+function makeGrassTile(){
+  const S = 512; const [c, g] = mkCanvas(S, S);
+  g.fillStyle = '#93c86c'; g.fillRect(0, 0, S, S);
+  // soft patches
+  for (let i = 0; i < 14; i++){
+    g.fillStyle = rnd() < .5 ? 'rgba(120,180,85,.35)' : 'rgba(170,215,130,.35)';
+    const x = rr(0, S), y = rr(0, S), r = rr(30, 80);
+    for (const dx of [-S, 0, S]) for (const dy of [-S, 0, S]){
+      wobblyBlob(g, x + dx, y + dy, r, r * .7, .15); g.fill();
+    }
+  }
+  // grass strokes
+  g.lineCap = 'round';
+  for (let i = 0; i < 160; i++){
+    const x = rr(0, S), y = rr(0, S);
+    g.strokeStyle = rnd() < .6 ? 'rgba(70,130,50,.55)' : 'rgba(60,110,40,.45)';
+    g.lineWidth = rr(1.5, 2.5);
+    for (let k = -1; k <= 1; k++){
+      g.beginPath(); g.moveTo(x + k * 3, y);
+      g.quadraticCurveTo(x + k * 4, y - 6, x + k * 6 + rr(-1, 1), y - rr(8, 12)); g.stroke();
+    }
+  }
+  return c;
+}
+
+// ---------- props ----------
+function makeTree(){
+  const S = 340; const [c, g] = mkCanvas(S, S);
+  const cx = S / 2, base = S - 20;
+  g.lineJoin = 'round'; g.lineCap = 'round';
+  // trunk
+  g.fillStyle = '#9b6a43'; g.strokeStyle = INK; g.lineWidth = 6;
+  g.beginPath();
+  g.moveTo(cx - 24, base); g.quadraticCurveTo(cx - 14, base - 60, cx - 18, base - 130);
+  g.lineTo(cx + 18, base - 130); g.quadraticCurveTo(cx + 14, base - 60, cx + 26, base);
+  g.quadraticCurveTo(cx, base + 6, cx - 24, base); g.closePath(); g.fill(); g.stroke();
+  g.strokeStyle = 'rgba(0,0,0,.35)'; g.lineWidth = 3;
+  g.beginPath(); g.moveTo(cx - 4, base - 20); g.lineTo(cx - 6, base - 70); g.stroke();
+  // canopy blobs
+  const blobs = [];
+  for (let i = 0; i < 6; i++) blobs.push([cx + rr(-70, 70), base - 175 + rr(-60, 40), rr(52, 74)]);
+  blobs.push([cx, base - 200, 90]);
+  g.fillStyle = '#4f9a45'; g.strokeStyle = INK; g.lineWidth = 6;
+  for (const b of blobs){ wobblyBlob(g, b[0], b[1], b[2], b[2] * .9, .08); g.stroke(); }
+  for (const b of blobs){ wobblyBlob(g, b[0], b[1], b[2], b[2] * .9, .08); g.fill(); }
+  // highlights
+  g.fillStyle = 'rgba(160,215,110,.55)';
+  for (let i = 0; i < 5; i++){ wobblyBlob(g, cx + rr(-60, 40), base - 230 + rr(-30, 50), rr(14, 26), rr(10, 18), .2); g.fill(); }
+  return { canvas: c, ax: cx, ay: base };
+}
+function makeStone(){
+  const S = 150; const [c, g] = mkCanvas(S, S);
+  const cx = S / 2, base = S - 25;
+  const rx = rr(40, 58), ry = rr(28, 38);
+  g.lineJoin = 'round';
+  g.fillStyle = '#b7b4ad'; g.strokeStyle = INK; g.lineWidth = 5;
+  wobblyBlob(g, cx, base - ry * .8, rx, ry, .12, 10); g.fill(); g.stroke();
+  g.fillStyle = 'rgba(255,255,255,.45)';
+  wobblyBlob(g, cx - rx * .3, base - ry * 1.25, rx * .35, ry * .25, .2, 8); g.fill();
+  g.strokeStyle = 'rgba(0,0,0,.3)'; g.lineWidth = 3; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(cx + rx * .1, base - ry * .4); g.lineTo(cx + rx * .4, base - ry * .9); g.stroke();
+  return { canvas: c, ax: cx, ay: base, r: rx * .8 };
+}
+const PETALS = ['#ffffff', '#ffd84d', '#ff8fb1', '#b9a4ff', '#ff9f5a'];
+function makeFlower(){
+  const S = 60; const [c, g] = mkCanvas(S, S);
+  const cx = S / 2, cy = S / 2;
+  g.strokeStyle = '#3f7a33'; g.lineWidth = 3; g.lineCap = 'round';
+  g.beginPath(); g.moveTo(cx, cy); g.lineTo(cx, cy + 18); g.stroke();
+  const col = PETALS[Math.floor(rnd() * PETALS.length)];
+  g.fillStyle = col; g.strokeStyle = INK; g.lineWidth = 2.5;
+  const n = 5, rot = rnd() * Math.PI;
+  for (let i = 0; i < n; i++){
+    const a = rot + i / n * Math.PI * 2;
+    g.beginPath(); g.ellipse(cx + Math.cos(a) * 8, cy + Math.sin(a) * 8, 6.5, 5, a, 0, Math.PI * 2); g.fill(); g.stroke();
+  }
+  g.fillStyle = col === '#ffd84d' ? '#ff9f5a' : '#ffd84d';
+  g.beginPath(); g.arc(cx, cy, 4.5, 0, Math.PI * 2); g.fill(); g.stroke();
+  return { canvas: c, ax: cx, ay: cy + 18 };
+}
+
+const grassTile = makeGrassTile();
+const grassPattern = ctx.createPattern(grassTile, 'repeat');
+const treeArt = Array.from({ length: 4 }, makeTree);
+const stoneArt = Array.from({ length: 4 }, makeStone);
+const flowerArt = Array.from({ length: 10 }, makeFlower);
+
+// ---------- world layout ----------
+const SPAWN = { x: WORLD_W / 2, y: WORLD_H / 2 };
+const trees = [], stones = [], flowers = [];
+function farFrom(list, x, y, d){ return list.every(o => (o.x - x) ** 2 + (o.y - y) ** 2 > d * d); }
+function place(list, n, minD, make){
+  let tries = 0;
+  while (list.length < n && tries++ < 4000){
+    const x = rr(160, WORLD_W - 160), y = rr(220, WORLD_H - 120);
+    if ((x - SPAWN.x) ** 2 + (y - SPAWN.y) ** 2 < 260 * 260) continue;
+    if (!farFrom(trees, x, y, minD) || !farFrom(stones, x, y, minD * .7)) continue;
+    list.push(make(x, y));
+  }
+}
+place(trees, 22, 260, (x, y) => ({ x, y, art: treeArt[Math.floor(rnd() * treeArt.length)], r: 30 }));
+place(stones, 16, 180, (x, y) => { const art = stoneArt[Math.floor(rnd() * stoneArt.length)]; return { x, y, art, r: art.r }; });
+// flowers in little clusters
+for (let k = 0; k < 28; k++){
+  const fx = rr(120, WORLD_W - 120), fy = rr(120, WORLD_H - 120), n = 3 + Math.floor(rnd() * 5);
+  for (let i = 0; i < n; i++) flowers.push({ x: fx + rr(-60, 60), y: fy + rr(-40, 40), art: flowerArt[Math.floor(rnd() * flowerArt.length)] });
+}
+const solids = [...trees, ...stones];
+
+// ---------- player ----------
+const sheet = new Image(); let sheetReady = false;
+sheet.onload = () => sheetReady = true; sheet.src = SHEET_SRC;
+const player = { x: SPAWN.x, y: SPAWN.y, dir: 'down', moving: false, animT: 0, frame: 0, target: null, stuckT: 0 };
+
+// ---------- input ----------
+const keys = new Set();
+const KEYMAP = { ArrowUp:'u', KeyW:'u', ArrowDown:'d', KeyS:'d', ArrowLeft:'l', KeyA:'l', ArrowRight:'r', KeyD:'r' };
+window.addEventListener('keydown', e => { const k = KEYMAP[e.code]; if (k){ keys.add(k); player.target = null; e.preventDefault(); hideHint(); } });
+window.addEventListener('keyup', e => { const k = KEYMAP[e.code]; if (k) keys.delete(k); });
+window.addEventListener('blur', () => keys.clear());
+
+// pointer: short tap = walk to point, drag = floating joystick
+const JOY_R = 60, DRAG_START = 14;
+let ptr = null; // {id, sx, sy, x, y, t, joy}
+cv.addEventListener('pointerdown', e => {
+  if (ptr) return;
+  cv.setPointerCapture(e.pointerId);
+  ptr = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x: e.clientX, y: e.clientY, t: performance.now(), joy: false };
+  hideHint();
+});
+cv.addEventListener('pointermove', e => {
+  if (!ptr || e.pointerId !== ptr.id) return;
+  ptr.x = e.clientX; ptr.y = e.clientY;
+  if (!ptr.joy && Math.hypot(ptr.x - ptr.sx, ptr.y - ptr.sy) > DRAG_START){ ptr.joy = true; player.target = null; }
+});
+function endPtr(e){
+  if (!ptr || e.pointerId !== ptr.id) return;
+  if (!ptr.joy){
+    const wx = (ptr.sx - W / 2) / ZOOM + cam.x, wy = (ptr.sy - H / 2) / ZOOM + cam.y;
+    player.target = { x: clamp(wx, PLAYER_R, WORLD_W - PLAYER_R), y: clamp(wy, PLAYER_R, WORLD_H - PLAYER_R), t: 0 };
+    player.stuckT = 0;
+  }
+  ptr = null;
+}
+cv.addEventListener('pointerup', endPtr);
+cv.addEventListener('pointercancel', endPtr);
+cv.addEventListener('contextmenu', e => e.preventDefault());
+
+const hintEl = document.getElementById('hint');
+let hintHidden = false;
+function hideHint(){ if (!hintHidden){ hintHidden = true; setTimeout(() => hintEl.classList.add('hide'), 1200); } }
+
+// ---------- movement ----------
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+function collide(nx, ny){
+  for (const s of solids){
+    const dx = nx - s.x, dy = ny - s.y, min = s.r + PLAYER_R;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < min * min){
+      const d = Math.sqrt(d2) || 0.0001;
+      nx = s.x + dx / d * min; ny = s.y + dy / d * min;
+    }
+  }
+  return [clamp(nx, PLAYER_R, WORLD_W - PLAYER_R), clamp(ny, PLAYER_R + 40, WORLD_H - PLAYER_R)];
+}
+function update(dt){
+  let vx = 0, vy = 0;
+  if (keys.size){
+    vx = (keys.has('r') ? 1 : 0) - (keys.has('l') ? 1 : 0);
+    vy = (keys.has('d') ? 1 : 0) - (keys.has('u') ? 1 : 0);
+  } else if (ptr && ptr.joy){
+    let dx = ptr.x - ptr.sx, dy = ptr.y - ptr.sy; const d = Math.hypot(dx, dy);
+    if (d > 8){ const m = Math.min(1, d / JOY_R); vx = dx / d * m; vy = dy / d * m; }
+  } else if (player.target){
+    const dx = player.target.x - player.x, dy = player.target.y - player.y, d = Math.hypot(dx, dy);
+    if (d < 6){ player.target = null; } else { const m = Math.min(1, d / (SPEED * dt) ); vx = dx / d * Math.min(1, m); vy = dy / d * Math.min(1, m); }
+  }
+  const mag = Math.hypot(vx, vy);
+  if (mag > 1){ vx /= mag; vy /= mag; }
+  const moving = mag > 0.05;
+  if (moving){
+    const ox = player.x, oy = player.y;
+    [player.x, player.y] = collide(player.x + vx * SPEED * dt, player.y + vy * SPEED * dt);
+    // facing: dominant axis
+    if (Math.abs(vx) > Math.abs(vy)) player.dir = vx > 0 ? 'right' : 'left';
+    else player.dir = vy > 0 ? 'down' : 'up';
+    // give up on a tap target if blocked
+    if (player.target){
+      const moved = Math.hypot(player.x - ox, player.y - oy);
+      player.stuckT = moved < SPEED * dt * 0.25 ? player.stuckT + dt : 0;
+      if (player.stuckT > 0.25) player.target = null;
+    }
+    if (!player.moving){ player.animT = 0; player.frame = 1; } // start stepping right away
+    player.animT += dt;
+    while (player.animT >= FRAME_TIME){ player.animT -= FRAME_TIME; player.frame = (player.frame + 1) % 4; }
+  } else {
+    player.dir = 'down'; player.frame = 0; player.animT = 0; // idle = front frame 1
+  }
+  player.moving = moving;
+}
+
+// ---------- camera ----------
+const cam = { x: player.x, y: player.y - 60 };
+function updateCam(dt){
+  const tx = player.x, ty = player.y - 60;
+  const k = 1 - Math.pow(0.0008, dt);
+  cam.x += (tx - cam.x) * k; cam.y += (ty - cam.y) * k;
+  const hw = W / 2 / ZOOM, hh = H / 2 / ZOOM;
+  cam.x = WORLD_W > hw * 2 ? clamp(cam.x, hw, WORLD_W - hw) : WORLD_W / 2;
+  cam.y = WORLD_H > hh * 2 ? clamp(cam.y, hh, WORLD_H - hh) : WORLD_H / 2;
+}
+
+// ---------- render ----------
+function shadow(x, y, rx, ry){
+  ctx.fillStyle = 'rgba(30,60,20,.22)';
+  ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2); ctx.fill();
+}
+function drawPlayer(){
+  shadow(player.x, player.y, 40, 12);
+  if (!sheetReady) return;
+  const row = ROW[player.dir], col = player.frame;
+  const s = SPRITE_SIZE;
+  ctx.drawImage(sheet, col * FRAME_PX, row * FRAME_PX, FRAME_PX, FRAME_PX,
+    player.x - s / 2, player.y - s * FEET_Y, s, s);
+}
+function render(){
+  ctx.setTransform(DPR * ZOOM, 0, 0, DPR * ZOOM, DPR * (W / 2 - cam.x * ZOOM), DPR * (H / 2 - cam.y * ZOOM));
+  const vx0 = cam.x - W / 2 / ZOOM, vy0 = cam.y - H / 2 / ZOOM, vx1 = cam.x + W / 2 / ZOOM, vy1 = cam.y + H / 2 / ZOOM;
+  const inView = (x, y, m) => x > vx0 - m && x < vx1 + m && y > vy0 - m && y < vy1 + m + 60;
+
+  // outside the world
+  ctx.fillStyle = '#5f8f45'; ctx.fillRect(vx0 - 10, vy0 - 10, vx1 - vx0 + 20, vy1 - vy0 + 20);
+  // grass
+  ctx.fillStyle = grassPattern; ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  // world edge (rough hedge line)
+  ctx.strokeStyle = INK; ctx.lineWidth = 6; ctx.strokeRect(0, 0, WORLD_W, WORLD_H);
+
+  // ground layer: flowers + tap marker
+  for (const f of flowers) if (inView(f.x, f.y, 40)) ctx.drawImage(f.art.canvas, f.x - f.art.ax, f.y - f.art.ay);
+  if (player.target){
+    const t = performance.now() / 1000;
+    ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.ellipse(player.target.x, player.target.y, 18 + Math.sin(t * 8) * 3, 7 + Math.sin(t * 8), 0, 0, Math.PI * 2); ctx.stroke();
+  }
+
+  // y-sorted layer: stones, trees, player
+  const list = [];
+  for (const s of stones) if (inView(s.x, s.y, 120)) list.push(s);
+  for (const t of trees) if (inView(t.x, t.y, 260)) list.push(t);
+  list.push(player);
+  list.sort((a, b) => a.y - b.y);
+  for (const o of list){
+    if (o === player){ drawPlayer(); continue; }
+    if (o.art.canvas.width > 200) shadow(o.x, o.y, 70, 18); else shadow(o.x, o.y - 4, o.r * 1.1, 10);
+    ctx.drawImage(o.art.canvas, o.x - o.art.ax, o.y - o.art.ay);
+  }
+
+  // screen-space UI: joystick
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  if (ptr && ptr.joy){
+    let dx = ptr.x - ptr.sx, dy = ptr.y - ptr.sy; const d = Math.hypot(dx, dy);
+    if (d > JOY_R){ dx = dx / d * JOY_R; dy = dy / d * JOY_R; }
+    ctx.fillStyle = 'rgba(255,255,255,.28)'; ctx.strokeStyle = 'rgba(29,29,29,.55)'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(ptr.sx, ptr.sy, JOY_R, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.strokeStyle = INK;
+    ctx.beginPath(); ctx.arc(ptr.sx + dx, ptr.sy + dy, 26, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+}
+
+// ---------- loop ----------
+let last = performance.now();
+function loop(now){
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(dt); updateCam(dt); render();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+window.__game = { player, trees, stones, cam }; // for debugging
+})();
+</script>
+</body>
+</html>
