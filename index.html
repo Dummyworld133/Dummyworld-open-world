@@ -19,6 +19,13 @@
     color:#2b3a1f;background:rgba(255,255,255,.72);padding:7px 14px;border-radius:999px;
     border:2px solid #1d1d1d;white-space:nowrap;pointer-events:none;transition:opacity .6s}
   #hint.hide{opacity:0}
+  #actions{position:fixed;right:calc(14px + env(safe-area-inset-right));bottom:calc(54px + env(safe-area-inset-bottom));display:flex;gap:12px;align-items:flex-end;z-index:2}
+  #actions button{width:72px;height:72px;border-radius:50%;border:3px solid #1d1d1d;background:#fff;color:#1d1d1d;
+    font:800 17px/1 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;box-shadow:0 4px 0 #1d1d1d;
+    touch-action:none;opacity:.45;transition:opacity .15s}
+  #actions button#btnShoot{width:84px;height:84px;background:#ffd84d}
+  #actions.has button{opacity:1}
+  #actions button:active{transform:translateY(3px);box-shadow:0 1px 0 #1d1d1d}
   #party{position:fixed;top:calc(10px + env(safe-area-inset-top));left:calc(10px + env(safe-area-inset-left));display:flex;gap:8px;z-index:2}
   #party button{width:56px;height:56px;border-radius:50%;border:3px solid #1d1d1d;background-color:rgba(255,255,255,.75);
     background-size:700% 700%;background-position:-21px -2px;background-repeat:no-repeat;padding:0;cursor:pointer;opacity:.7;transition:transform .15s,opacity .15s}
@@ -29,7 +36,8 @@
 <body>
 <canvas id="c"></canvas>
 <div id="party"></div>
-<div id="hint">탭하면 이동 · 끌면 조이스틱 · 위 얼굴로 캐릭터 교체</div>
+<div id="actions"><button type="button" id="btnPass">패스</button><button type="button" id="btnShoot">슛</button></div>
+<div id="hint">공에 닿으면 드리블 · 패스 받으면 그 캐릭터로 교체</div>
 <script>
 (() => {
 'use strict';
@@ -38,7 +46,6 @@ const CHARS = [
   { id: 'grummy', name: '그루미', src: 'sprites/grummy_sheet.png' },
   { id: 'chummy', name: '처미',   src: 'sprites/chummy_sheet.png' },
 ];
-const FOLLOW_GAP = 95;         // distance along the leader's path between party members
 
 // ---------- config ----------
 const WORLD_W = 3200, WORLD_H = 3200;
@@ -199,42 +206,18 @@ for (let k = 0; k < 28; k++){
 }
 const solids = [...trees, ...stones];
 
-// ---------- player ----------
+// ---------- player / party ----------
 const party = CHARS.map((c, i) => {
-  const img = new Image(); const ch = { ...c, img, ready: false, x: SPAWN.x - i * 70, y: SPAWN.y + 10, dir: 'down', moving: false, animT: 0, frame: 0, target: null, stuckT: 0 };
+  const img = new Image();
+  const ch = { ...c, img, ready: false, x: SPAWN.x + [0, -220, 220][i], y: SPAWN.y + (i ? 60 : 0),
+    dir: 'down', fx: 0, fy: 1, moving: false, animT: 0, frame: 0, target: null, stuckT: 0 };
   img.onload = () => ch.ready = true; img.src = c.src;
   return ch;
 });
 let player = party[0];
-// breadcrumb trail of the leader's feet (newest first), followers walk along it
-let trail = [];
-function resetTrail(){
-  trail = [];
-  const pts = party.map(c => [c.x, c.y]);
-  for (let i = 0; i < pts.length - 1; i++){
-    const [ax, ay] = pts[i], [bx, by] = pts[i + 1], d = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(d / 4));
-    for (let k = 0; k < n; k++) trail.push([ax + (bx - ax) * k / n, ay + (by - ay) * k / n]);
-  }
-  trail.push(pts[pts.length - 1]);
-}
-resetTrail();
-function pushTrail(){
-  const h = trail[0];
-  if (!h || Math.hypot(player.x - h[0], player.y - h[1]) >= 4) trail.unshift([player.x, player.y]);
-  const maxLen = Math.ceil(FOLLOW_GAP * party.length / 4) + 20;
-  if (trail.length > maxLen) trail.length = maxLen;
-}
-function trailPoint(dist){
-  let acc = 0, prev = [player.x, player.y];
-  for (const p of trail){
-    const d = Math.hypot(p[0] - prev[0], p[1] - prev[1]);
-    if (acc + d >= dist){ const t = (dist - acc) / (d || 1); return [prev[0] + (p[0] - prev[0]) * t, prev[1] + (p[1] - prev[1]) * t]; }
-    acc += d; prev = p;
-  }
-  return prev;
-}
 function animate(ch, moving, vx, vy, dt){
   if (moving){
+    const m = Math.hypot(vx, vy) || 1; ch.fx = vx / m; ch.fy = vy / m; // last facing (for dribble/pass aim)
     if (Math.abs(vx) > Math.abs(vy)) ch.dir = vx > 0 ? 'right' : 'left';
     else ch.dir = vy > 0 ? 'down' : 'up';
     if (!ch.moving){ ch.animT = 0; ch.frame = 1; } // start stepping right away
@@ -243,27 +226,129 @@ function animate(ch, moving, vx, vy, dt){
   } else { ch.dir = 'down'; ch.frame = 0; ch.animT = 0; } // idle = front frame 1
   ch.moving = moving;
 }
-function updateFollowers(dt){
-  let i = 0;
+
+// teammates spread out around the leader but never wander too far
+const SLOT_FWD = 90, SLOT_SIDE = 260;   // formation: slightly ahead, out to each side
+const SLOT_SLACK = 140;                  // don't move until this far from the slot
+const MAX_SEP = 460;                     // hard leash to the leader
+let formAng = Math.PI / 2;               // smoothed leader facing
+function updateTeammates(dt){
+  const want = Math.atan2(player.fy, player.fx);
+  let da = want - formAng; while (da > Math.PI) da -= 2 * Math.PI; while (da < -Math.PI) da += 2 * Math.PI;
+  formAng += da * Math.min(1, dt * 1.5);
+  const fx = Math.cos(formAng), fy = Math.sin(formAng);
+  let slot = 0;
   for (const ch of party){
     if (ch === player) continue;
-    i++;
-    const [tx, ty] = trailPoint(FOLLOW_GAP * i);
+    const side = slot++ === 0 ? -1 : 1;
+    let tx = player.x + fx * SLOT_FWD - fy * SLOT_SIDE * side;
+    let ty = player.y + fy * SLOT_FWD + fx * SLOT_SIDE * side;
+    // a pass is on its way to me: go meet the ball
+    if (!ball.owner && ball.passTo === ch){ tx = ball.x; ty = ball.y; }
     const dx = tx - ch.x, dy = ty - ch.y, d = Math.hypot(dx, dy);
-    const step = Math.min(d, SPEED * 1.15 * dt);
-    const moving = d > 3;
-    if (moving){ ch.x += dx / d * step; ch.y += dy / d * step; }
-    animate(ch, moving, dx, dy, dt);
+    const far = Math.hypot(player.x - ch.x, player.y - ch.y) > MAX_SEP;
+    if (ch.chasing || d > SLOT_SLACK || far || ball.passTo === ch) ch.chasing = d > 12;
+    let moving = false, vx = 0, vy = 0;
+    if (ch.chasing){
+      const sp = SPEED * (far ? 1.25 : 0.95);
+      vx = dx / d; vy = dy / d;
+      [ch.x, ch.y] = collide(ch.x + vx * sp * dt, ch.y + vy * sp * dt);
+      moving = true;
+    }
+    animate(ch, moving, vx, vy, dt);
   }
 }
 function setLeader(id){
   const next = party.find(c => c.id === id);
   if (!next || next === player) return;
-  // new order: chosen one first, others keep their relative order
   const rest = party.filter(c => c !== next);
   party.length = 0; party.push(next, ...rest);
-  next.target = player.target; player.target = null;
-  player = next; resetTrail(); updateButtons();
+  next.target = null; player.target = null;
+  next.chasing = false; player.chasing = false;
+  player = next; updateButtons();
+}
+
+// ---------- ball ----------
+const BALL_R = 20;
+const BALL_DRAG = 1.6;          // exponential drag per second: v *= e^(-drag*dt); roll distance = v0 / drag
+const KICK_DIST = 760;          // how far a shot rolls (same for everyone)
+const PICKUP_R = 46;            // feet-to-ball distance that takes the ball
+const DRIBBLE_AHEAD = 50;
+const ball = { x: SPAWN.x, y: SPAWN.y + 170, vx: 0, vy: 0, owner: null, lastKicker: null, kickT: 0, passTo: null, spin: 0 };
+function kickBall(dirX, dirY, dist){
+  const m = Math.hypot(dirX, dirY) || 1, v0 = BALL_DRAG * dist;
+  ball.lastKicker = ball.owner; ball.owner = null; ball.kickT = 0;
+  ball.vx = dirX / m * v0; ball.vy = dirY / m * v0;
+}
+function pass(){
+  if (ball.owner !== player) return;
+  // pick the teammate closest to where I'm facing
+  let best = null, bestScore = -Infinity;
+  for (const ch of party){
+    if (ch === player) continue;
+    const dx = ch.x - player.x, dy = ch.y - player.y, d = Math.hypot(dx, dy) || 1;
+    const score = (dx * player.fx + dy * player.fy) / d - d / 2000;
+    if (score > bestScore){ bestScore = score; best = ch; }
+  }
+  if (!best) return;
+  const lead = best.moving ? 0.35 : 0;  // aim a little ahead of a moving teammate
+  const tx = best.x + best.fx * SPEED * lead, ty = best.y + best.fy * SPEED * lead;
+  const d = Math.hypot(tx - ball.x, ty - ball.y);
+  kickBall(tx - ball.x, ty - ball.y, d + 70);
+  ball.passTo = best;
+}
+function shoot(){
+  if (ball.owner !== player) return;
+  kickBall(player.fx, player.fy, KICK_DIST);
+  ball.passTo = null;
+}
+function updateBall(dt){
+  const o = ball.owner;
+  if (o){
+    // dribble: ball rolls just ahead of the owner's feet
+    const moving = o.moving;
+    const ax = moving ? o.fx : 0, ay = moving ? o.fy : 1;
+    const wob = moving ? Math.sin(performance.now() / 1000 * 11) * 6 : 0;
+    const tx = o.x + ax * (DRIBBLE_AHEAD + wob), ty = o.y + ay * (DRIBBLE_AHEAD + wob) * 0.8 + 4;
+    const k = 1 - Math.pow(1e-8, dt);
+    const nx = ball.x + (tx - ball.x) * k, ny = ball.y + (ty - ball.y) * k;
+    ball.spin += Math.hypot(nx - ball.x, ny - ball.y) / BALL_R;
+    ball.x = nx; ball.y = ny; ball.vx = ball.vy = 0;
+    return;
+  }
+  ball.kickT += dt;
+  const f = Math.exp(-BALL_DRAG * dt);
+  ball.vx *= f; ball.vy *= f;
+  if (Math.hypot(ball.vx, ball.vy) < 8){ ball.vx = ball.vy = 0; }
+  let nx = ball.x + ball.vx * dt, ny = ball.y + ball.vy * dt;
+  // bounce off trees / stones
+  for (const s of solids){
+    const dx = nx - s.x, dy = ny - s.y, min = s.r + BALL_R, d = Math.hypot(dx, dy);
+    if (d < min){
+      const ux = dx / (d || 1), uy = dy / (d || 1), dot = ball.vx * ux + ball.vy * uy;
+      if (dot < 0){ ball.vx -= 1.7 * dot * ux; ball.vy -= 1.7 * dot * uy; }
+      nx = s.x + ux * min; ny = s.y + uy * min;
+    }
+  }
+  // bounce off world edges
+  if (nx < BALL_R){ nx = BALL_R; ball.vx = Math.abs(ball.vx) * .7; }
+  if (nx > WORLD_W - BALL_R){ nx = WORLD_W - BALL_R; ball.vx = -Math.abs(ball.vx) * .7; }
+  if (ny < BALL_R + 30){ ny = BALL_R + 30; ball.vy = Math.abs(ball.vy) * .7; }
+  if (ny > WORLD_H - BALL_R){ ny = WORLD_H - BALL_R; ball.vy = -Math.abs(ball.vy) * .7; }
+  ball.spin += Math.hypot(nx - ball.x, ny - ball.y) / BALL_R;
+  ball.x = nx; ball.y = ny;
+  if (!ball.vx && !ball.vy) ball.passTo = null;
+  // whoever touches a loose ball gets it (the kicker has to wait a moment)
+  let taker = null, bestD = PICKUP_R;
+  for (const ch of party){
+    if (ch === ball.lastKicker && ball.kickT < 0.4) continue;
+    const d = Math.hypot(ch.x - ball.x, ch.y - ball.y);
+    if (d < bestD){ bestD = d; taker = ch; }
+  }
+  if (taker){
+    ball.owner = taker; ball.passTo = null;
+    if (taker !== player) setLeader(taker.id);   // receiving a pass hands you control
+  }
 }
 
 // ---------- input ----------
@@ -344,8 +429,8 @@ function update(dt){
     }
   }
   animate(player, moving, vx, vy, dt);
-  if (moving) pushTrail();
-  updateFollowers(dt);
+  updateTeammates(dt);
+  updateBall(dt);
 }
 
 // ---------- camera ----------
@@ -366,9 +451,31 @@ function shadow(x, y, rx, ry){
 }
 function drawChar(ch){
   shadow(ch.x, ch.y, 40, 12);
+  if (ch === player){ ctx.strokeStyle = 'rgba(255,240,120,.95)'; ctx.lineWidth = 5; ctx.beginPath(); ctx.ellipse(ch.x, ch.y, 46, 15, 0, 0, Math.PI * 2); ctx.stroke(); }
   if (!ch.ready) return;
   const row = ROW[ch.dir], col = ch.frame, s = SPRITE_SIZE;
   ctx.drawImage(ch.img, col * FRAME_PX, row * FRAME_PX, FRAME_PX, FRAME_PX, ch.x - s / 2, ch.y - s * FEET_Y, s, s);
+}
+function drawBall(){
+  const x = ball.x, y = ball.y;
+  shadow(x, y + 2, BALL_R * 1.05, 6);
+  const cy = y - BALL_R;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(x, cy, BALL_R, 0, Math.PI * 2);
+  ctx.fillStyle = '#fffdf6'; ctx.fill();
+  ctx.clip();
+  // rolling patches: slide across the ball face with spin
+  ctx.fillStyle = '#1d1d1d';
+  const ph = ball.spin % (Math.PI * 2);
+  for (let i = 0; i < 3; i++){
+    const a = ph + i * 2.1, px = x + Math.cos(a) * BALL_R * 0.75, py = cy + Math.sin(a * 0.7 + i) * BALL_R * 0.45;
+    if (Math.cos(a) > -0.6){ ctx.beginPath(); ctx.ellipse(px, py, 5.5 * (0.5 + 0.5 * Math.abs(Math.sin(a + 1.57))) + 1.5, 5.5, 0, 0, Math.PI * 2); ctx.fill(); }
+  }
+  ctx.fillStyle = 'rgba(0,0,0,.12)';
+  ctx.beginPath(); ctx.arc(x + 5, cy + 5, BALL_R, 0, Math.PI * 2); ctx.fill();
+  ctx.restore();
+  ctx.strokeStyle = INK; ctx.lineWidth = 4;
+  ctx.beginPath(); ctx.arc(x, cy, BALL_R, 0, Math.PI * 2); ctx.stroke();
 }
 function render(){
   ctx.setTransform(DPR * ZOOM, 0, 0, DPR * ZOOM, DPR * (W / 2 - cam.x * ZOOM), DPR * (H / 2 - cam.y * ZOOM));
@@ -395,8 +502,10 @@ function render(){
   for (const s of stones) if (inView(s.x, s.y, 120)) list.push(s);
   for (const t of trees) if (inView(t.x, t.y, 260)) list.push(t);
   for (const ch of party) list.push(ch);
+  list.push(ball);
   list.sort((a, b) => a.y - b.y);
   for (const o of list){
+    if (o === ball){ drawBall(); continue; }
     if (o.img){ drawChar(o); continue; }
     if (o.art.canvas.width > 200) shadow(o.x, o.y, 70, 18); else shadow(o.x, o.y - 4, o.r * 1.1, 10);
     ctx.drawImage(o.art.canvas, o.x - o.art.ax, o.y - o.art.ay);
@@ -434,8 +543,18 @@ for (const c of CHARS){
 function updateButtons(){ for (const b of partyEl.children) b.classList.toggle('on', b.dataset.id === player.id); }
 updateButtons();
 window.addEventListener('keydown', e => { const n = { Digit1: 0, Digit2: 1, Digit3: 2 }[e.code]; if (n !== undefined) setLeader(CHARS[n].id); });
+const actionsEl = document.getElementById('actions');
+for (const [id, fn] of [['btnPass', pass], ['btnShoot', shoot]]){
+  const b = document.getElementById(id);
+  b.addEventListener('pointerdown', e => { e.stopPropagation(); e.preventDefault(); fn(); hideHint(); });
+}
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space'){ e.preventDefault(); pass(); }
+  if (e.code === 'KeyF' || e.code === 'Enter'){ e.preventDefault(); shoot(); }
+});
+setInterval(() => actionsEl.classList.toggle('has', ball.owner === player), 100);
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
-window.__game = { get player(){ return player; }, party, trees, stones, cam, setLeader }; // for debugging
+window.__game = { get player(){ return player; }, party, ball, pass, shoot, trees, stones, cam, setLeader }; // for debugging
 })();
 </script>
 </body>
