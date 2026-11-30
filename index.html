@@ -19,15 +19,26 @@
     color:#2b3a1f;background:rgba(255,255,255,.72);padding:7px 14px;border-radius:999px;
     border:2px solid #1d1d1d;white-space:nowrap;pointer-events:none;transition:opacity .6s}
   #hint.hide{opacity:0}
+  #party{position:fixed;top:calc(10px + env(safe-area-inset-top));left:calc(10px + env(safe-area-inset-left));display:flex;gap:8px;z-index:2}
+  #party button{width:56px;height:56px;border-radius:50%;border:3px solid #1d1d1d;background-color:rgba(255,255,255,.75);
+    background-size:700% 700%;background-position:-21px -2px;background-repeat:no-repeat;padding:0;cursor:pointer;opacity:.7;transition:transform .15s,opacity .15s}
+  #party button.on{opacity:1;transform:scale(1.12);background-color:#fff6b0}
+  #party button:focus-visible{outline:3px solid #fff;outline-offset:2px}
 </style>
 </head>
 <body>
 <canvas id="c"></canvas>
-<div id="hint">탭하면 이동 · 끌면 조이스틱 · PC는 방향키/WASD</div>
+<div id="party"></div>
+<div id="hint">탭하면 이동 · 끌면 조이스틱 · 위 얼굴로 캐릭터 교체</div>
 <script>
 (() => {
 'use strict';
-const SHEET_SRC = "sprites/dummy1_sheet.png";
+const CHARS = [
+  { id: 'dummy',  name: '더미',   src: 'sprites/dummy1_sheet.png' },
+  { id: 'grummy', name: '그루미', src: 'sprites/grummy_sheet.png' },
+  { id: 'chummy', name: '처미',   src: 'sprites/chummy_sheet.png' },
+];
+const FOLLOW_GAP = 95;         // distance along the leader's path between party members
 
 // ---------- config ----------
 const WORLD_W = 3200, WORLD_H = 3200;
@@ -189,9 +200,71 @@ for (let k = 0; k < 28; k++){
 const solids = [...trees, ...stones];
 
 // ---------- player ----------
-const sheet = new Image(); let sheetReady = false;
-sheet.onload = () => sheetReady = true; sheet.src = SHEET_SRC;
-const player = { x: SPAWN.x, y: SPAWN.y, dir: 'down', moving: false, animT: 0, frame: 0, target: null, stuckT: 0 };
+const party = CHARS.map((c, i) => {
+  const img = new Image(); const ch = { ...c, img, ready: false, x: SPAWN.x - i * 70, y: SPAWN.y + 10, dir: 'down', moving: false, animT: 0, frame: 0, target: null, stuckT: 0 };
+  img.onload = () => ch.ready = true; img.src = c.src;
+  return ch;
+});
+let player = party[0];
+// breadcrumb trail of the leader's feet (newest first), followers walk along it
+let trail = [];
+function resetTrail(){
+  trail = [];
+  const pts = party.map(c => [c.x, c.y]);
+  for (let i = 0; i < pts.length - 1; i++){
+    const [ax, ay] = pts[i], [bx, by] = pts[i + 1], d = Math.hypot(bx - ax, by - ay), n = Math.max(1, Math.ceil(d / 4));
+    for (let k = 0; k < n; k++) trail.push([ax + (bx - ax) * k / n, ay + (by - ay) * k / n]);
+  }
+  trail.push(pts[pts.length - 1]);
+}
+resetTrail();
+function pushTrail(){
+  const h = trail[0];
+  if (!h || Math.hypot(player.x - h[0], player.y - h[1]) >= 4) trail.unshift([player.x, player.y]);
+  const maxLen = Math.ceil(FOLLOW_GAP * party.length / 4) + 20;
+  if (trail.length > maxLen) trail.length = maxLen;
+}
+function trailPoint(dist){
+  let acc = 0, prev = [player.x, player.y];
+  for (const p of trail){
+    const d = Math.hypot(p[0] - prev[0], p[1] - prev[1]);
+    if (acc + d >= dist){ const t = (dist - acc) / (d || 1); return [prev[0] + (p[0] - prev[0]) * t, prev[1] + (p[1] - prev[1]) * t]; }
+    acc += d; prev = p;
+  }
+  return prev;
+}
+function animate(ch, moving, vx, vy, dt){
+  if (moving){
+    if (Math.abs(vx) > Math.abs(vy)) ch.dir = vx > 0 ? 'right' : 'left';
+    else ch.dir = vy > 0 ? 'down' : 'up';
+    if (!ch.moving){ ch.animT = 0; ch.frame = 1; } // start stepping right away
+    ch.animT += dt;
+    while (ch.animT >= FRAME_TIME){ ch.animT -= FRAME_TIME; ch.frame = (ch.frame + 1) % 4; }
+  } else { ch.dir = 'down'; ch.frame = 0; ch.animT = 0; } // idle = front frame 1
+  ch.moving = moving;
+}
+function updateFollowers(dt){
+  let i = 0;
+  for (const ch of party){
+    if (ch === player) continue;
+    i++;
+    const [tx, ty] = trailPoint(FOLLOW_GAP * i);
+    const dx = tx - ch.x, dy = ty - ch.y, d = Math.hypot(dx, dy);
+    const step = Math.min(d, SPEED * 1.15 * dt);
+    const moving = d > 3;
+    if (moving){ ch.x += dx / d * step; ch.y += dy / d * step; }
+    animate(ch, moving, dx, dy, dt);
+  }
+}
+function setLeader(id){
+  const next = party.find(c => c.id === id);
+  if (!next || next === player) return;
+  // new order: chosen one first, others keep their relative order
+  const rest = party.filter(c => c !== next);
+  party.length = 0; party.push(next, ...rest);
+  next.target = player.target; player.target = null;
+  player = next; resetTrail(); updateButtons();
+}
 
 // ---------- input ----------
 const keys = new Set();
@@ -263,21 +336,16 @@ function update(dt){
     const ox = player.x, oy = player.y;
     [player.x, player.y] = collide(player.x + vx * SPEED * dt, player.y + vy * SPEED * dt);
     // facing: dominant axis
-    if (Math.abs(vx) > Math.abs(vy)) player.dir = vx > 0 ? 'right' : 'left';
-    else player.dir = vy > 0 ? 'down' : 'up';
     // give up on a tap target if blocked
     if (player.target){
       const moved = Math.hypot(player.x - ox, player.y - oy);
       player.stuckT = moved < SPEED * dt * 0.25 ? player.stuckT + dt : 0;
       if (player.stuckT > 0.25) player.target = null;
     }
-    if (!player.moving){ player.animT = 0; player.frame = 1; } // start stepping right away
-    player.animT += dt;
-    while (player.animT >= FRAME_TIME){ player.animT -= FRAME_TIME; player.frame = (player.frame + 1) % 4; }
-  } else {
-    player.dir = 'down'; player.frame = 0; player.animT = 0; // idle = front frame 1
   }
-  player.moving = moving;
+  animate(player, moving, vx, vy, dt);
+  if (moving) pushTrail();
+  updateFollowers(dt);
 }
 
 // ---------- camera ----------
@@ -296,13 +364,11 @@ function shadow(x, y, rx, ry){
   ctx.fillStyle = 'rgba(30,60,20,.22)';
   ctx.beginPath(); ctx.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2); ctx.fill();
 }
-function drawPlayer(){
-  shadow(player.x, player.y, 40, 12);
-  if (!sheetReady) return;
-  const row = ROW[player.dir], col = player.frame;
-  const s = SPRITE_SIZE;
-  ctx.drawImage(sheet, col * FRAME_PX, row * FRAME_PX, FRAME_PX, FRAME_PX,
-    player.x - s / 2, player.y - s * FEET_Y, s, s);
+function drawChar(ch){
+  shadow(ch.x, ch.y, 40, 12);
+  if (!ch.ready) return;
+  const row = ROW[ch.dir], col = ch.frame, s = SPRITE_SIZE;
+  ctx.drawImage(ch.img, col * FRAME_PX, row * FRAME_PX, FRAME_PX, FRAME_PX, ch.x - s / 2, ch.y - s * FEET_Y, s, s);
 }
 function render(){
   ctx.setTransform(DPR * ZOOM, 0, 0, DPR * ZOOM, DPR * (W / 2 - cam.x * ZOOM), DPR * (H / 2 - cam.y * ZOOM));
@@ -328,10 +394,10 @@ function render(){
   const list = [];
   for (const s of stones) if (inView(s.x, s.y, 120)) list.push(s);
   for (const t of trees) if (inView(t.x, t.y, 260)) list.push(t);
-  list.push(player);
+  for (const ch of party) list.push(ch);
   list.sort((a, b) => a.y - b.y);
   for (const o of list){
-    if (o === player){ drawPlayer(); continue; }
+    if (o.img){ drawChar(o); continue; }
     if (o.art.canvas.width > 200) shadow(o.x, o.y, 70, 18); else shadow(o.x, o.y - 4, o.r * 1.1, 10);
     ctx.drawImage(o.art.canvas, o.x - o.art.ax, o.y - o.art.ay);
   }
@@ -356,8 +422,20 @@ function loop(now){
   requestAnimationFrame(loop);
 }
 requestAnimationFrame(loop);
+const partyEl = document.getElementById('party');
+for (const c of CHARS){
+  const b = document.createElement('button');
+  b.type = 'button'; b.dataset.id = c.id; b.setAttribute('aria-label', c.name + ' 조작');
+  b.style.backgroundImage = `url(${c.src})`;
+  b.addEventListener('pointerdown', e => e.stopPropagation());
+  b.addEventListener('click', () => setLeader(c.id));
+  partyEl.appendChild(b);
+}
+function updateButtons(){ for (const b of partyEl.children) b.classList.toggle('on', b.dataset.id === player.id); }
+updateButtons();
+window.addEventListener('keydown', e => { const n = { Digit1: 0, Digit2: 1, Digit3: 2 }[e.code]; if (n !== undefined) setLeader(CHARS[n].id); });
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
-window.__game = { player, trees, stones, cam }; // for debugging
+window.__game = { get player(){ return player; }, party, trees, stones, cam, setLeader }; // for debugging
 })();
 </script>
 </body>
