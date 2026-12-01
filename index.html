@@ -26,6 +26,9 @@
   #actions button#btnShoot{width:84px;height:84px;background:#ffd84d}
   #actions.has button{opacity:1}
   #actions button:active{transform:translateY(3px);box-shadow:0 1px 0 #1d1d1d}
+  #toHeist{position:fixed;top:calc(16px + env(safe-area-inset-top));right:calc(12px + env(safe-area-inset-right));z-index:2;
+    font:800 14px/1 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",sans-serif;color:#1d1d1d;background:#ffd84d;border:3px solid #1d1d1d;
+    border-radius:12px;padding:10px 12px;text-decoration:none;box-shadow:0 3px 0 #1d1d1d}
   #party{position:fixed;top:calc(10px + env(safe-area-inset-top));left:calc(10px + env(safe-area-inset-left));display:flex;gap:8px;z-index:2}
   #party button{width:56px;height:56px;border-radius:50%;border:3px solid #1d1d1d;background-color:rgba(255,255,255,.75);
     background-size:700% 700%;background-position:-21px -2px;background-repeat:no-repeat;padding:0;cursor:pointer;opacity:.7;transition:transform .15s,opacity .15s}
@@ -36,6 +39,7 @@
 <body>
 <canvas id="c"></canvas>
 <div id="party"></div>
+<a id="toHeist" href="heist/">털이 프로토타입 →</a>
 <div id="actions"><button type="button" id="btnPass">패스</button><button type="button" id="btnShoot">슛</button></div>
 <div id="hint">공에 닿으면 드리블 · 패스 받으면 그 캐릭터로 교체</div>
 <script>
